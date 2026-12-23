@@ -1,0 +1,7 @@
+[submodule "lib/commonlibsse-ng"]
+	path = lib/commonlibsse-ng
+	url = https://github.com/alandtse/CommonLibSSE-NG.git
+	branch = ng
+[submodule "lib/skse-mcp"]
+	path = lib/skse-mcp
+	url = https://github.com/QTR-Modding/SKSE-MCP.git
