@@ -24,6 +24,7 @@ namespace Torch
 		Mode          mode{ Mode::Automatic };
 		Zone::Verdict verdict{ Zone::Verdict::Neutral };  // the EFFECTIVE verdict (after combat rules and the torch limit)
 		bool          holdingTorch{ false };
+		bool          visualOnly{ false };  // a torch is still visible although none is equipped
 		std::string   note;  // e.g. "torch limit", "two-handed weapon / bow", "settling after loading / teleport"
 	};
 
@@ -64,6 +65,9 @@ namespace Torch
 	void               ToggleManualOff();
 	void               SetManualOff(bool a_off);
 	[[nodiscard]] bool IsManualOff();
+
+	// Runs the torch repair cycle on all current followers, even if no problem is detected (any thread).
+	void RequestFix();
 
 	// ---- Events / diagnostics (any thread) ---------------------------------
 	void OnTorchEquipped(RE::FormID a_actorID);

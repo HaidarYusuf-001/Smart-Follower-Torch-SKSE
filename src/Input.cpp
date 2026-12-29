@@ -7,6 +7,7 @@ namespace Input
 {
 	namespace
 	{
+		// Keys that are currently held (needed to know whether the modifier is down).
 		std::unordered_set<std::uint32_t> g_down;
 
 		class Sink : public RE::BSTEventSink<RE::InputEvent*>
@@ -32,6 +33,7 @@ namespace Input
 
 					const auto code = b->GetIDCode();
 
+					// Track which keys are down, so a modifier can be checked.
 					if (b->IsPressed()) g_down.insert(code);
 					else if (b->Value() == 0.0F) g_down.erase(code);
 
@@ -39,8 +41,8 @@ namespace Input
 					if (code != static_cast<std::uint32_t>(cfg.hotkeyKey)) continue;
 					if (cfg.hotkeyModifier != 0 && !g_down.contains(static_cast<std::uint32_t>(cfg.hotkeyModifier))) continue;
 
-					auto* ui = RE::UI::GetSingleton();
-					if (!ui || ui->GameIsPaused()) continue;
+					// Not while a menu, the console or a loading screen is open (typing, rebinding, ...).
+					if (auto* ui = RE::UI::GetSingleton(); !ui || ui->GameIsPaused()) continue;
 
 					Torch::ToggleManualOff();
 				}

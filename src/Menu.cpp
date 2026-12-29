@@ -440,6 +440,11 @@ namespace Menu
 			ImGuiMCP::EndDisabled();
 
 			ImGuiMCP::SeparatorText("Followers");
+			if (ImGuiMCP::Button("Fix stuck torches")) {
+				Torch::RequestFix();
+				g_status = "Close the menu: followers are fixed within a few seconds.";
+			}
+			Tip("For a follower who still visibly carries a torch although none is equipped. This normally happens automatically; the button forces it.");
 			if (snap.followers.empty()) {
 				ImGuiMCP::TextDisabled("No followers detected nearby.");
 			} else {
@@ -459,7 +464,7 @@ namespace Menu
 						ImGuiMCP::TableNextColumn();
 						ImGuiMCP::TextColored(VerdictColor(f.verdict), "%s", VerdictText(f.verdict));
 						ImGuiMCP::TableNextColumn();
-						ImGuiMCP::Text("%s", f.holdingTorch ? "in hand" : "-");
+						ImGuiMCP::Text("%s", f.holdingTorch ? "in hand" : (f.visualOnly ? "visual only!" : "-"));
 						ImGuiMCP::TableNextColumn();
 						ImGuiMCP::BeginDisabled(f.baseSpec.empty());
 						int mode = static_cast<int>(f.mode);

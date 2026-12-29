@@ -25,6 +25,7 @@ namespace Torch
 			Clock::time_point windowStart{};
 			Clock::time_point forbidBackoffUntil{};         // stops the immediate "take it away again" reaction
 			Clock::time_point forceBackoffUntil{};          // stops OUR equipping (never stops us from taking a torch away)
+			Clock::time_point ignoreEquipUntil{};           // our own repair re-equip: do not react to it
 			bool              holdActive{ false };          // engine torch evaluation is currently held for this actor
 			Clock::time_point holdSince{};
 		};
@@ -49,6 +50,11 @@ namespace Torch
 			RE::NiPoint3      lastPos{};
 			int               forceEquips{ 0 };
 			int               unequipFails{ 0 };
+			// Repair of a torch that is still VISIBLE although the equipment data says it is gone.
+			int               ghostCycles{ 0 };
+			int               repairStage{ 0 };  // 0 none, 1 3D refreshed, 2 torch re-equipped, 3 taken off again
+			bool              manualFix{ false };
+			Clock::time_point nextRepair{};
 		};
 
 		std::mutex                             g_lock;
@@ -59,6 +65,7 @@ namespace Torch
 		std::atomic_bool                       g_holdDisabled{ false };
 
 		std::atomic_bool         g_manualOff{ false };
+		std::atomic_bool         g_fixRequested{ false };  // "Fix stuck torches" button
 		std::atomic<Clock::rep>  g_globalSettleUntil{ 0 };
 
 		std::mutex g_snapLock;  // guards g_snapshot
@@ -109,6 +116,15 @@ namespace Torch
 		// ------------------------------------------------------------------
 		// Helpers
 		// ------------------------------------------------------------------
+		// Identifies the "area" a reference is in: the interior cell, or the whole exterior worldspace.
+		RE::FormID AreaKey(RE::TESObjectREFR* a_ref)
+		{
+			auto* cell = a_ref->GetParentCell();
+			if (cell && cell->IsInteriorCell()) return cell->GetFormID();
+			const auto* world = a_ref->GetWorldspace();
+			return world ? world->GetFormID() : 0;
+		}
+
 		std::string MakeSpec(const RE::TESForm* a_form)
 		{
 			if (!a_form) return {};
@@ -364,7 +380,8 @@ namespace Torch
 			if (auto* mgr = RE::ActorEquipManager::GetSingleton()) {
 				logger::debug("FORBID: {} ({:08X}) puts the torch away", a->GetName(), a->GetFormID());
 				a_loc.lastUnequip = now;
-				mgr->UnequipObject(a, torch, nullptr, 1, nullptr, false, false, false, false);
+				// applyNow = true: update the 3D and animation together with the data.
+				mgr->UnequipObject(a, torch, nullptr, 1, nullptr, false, false, false, true);
 				// Our own removal must not be mistaken for "the combat AI took the left hand".
 				a_loc.hadTorch = false;
 				a_loc.suppressLockUntil = now + 3s;
@@ -404,6 +421,103 @@ namespace Torch
 			return false;
 		}
 
+		// ------------------------------------------------------------------
+		// "Stuck torch": the equipment data says no torch, but the 3D still shows one. This happens when the
+		// torch was unequipped (by the engine or by us) while the actor's 3D was being rebuilt, e.g. on the way
+		// out of a cave. Looking only at the data would never notice it, so we also look at the biped.
+		// ------------------------------------------------------------------
+		bool BipedShowsTorch(RE::Actor* a)
+		{
+			if (!Has3DReady(a)) return false;
+			const auto& biped = a->GetBiped();
+			for (std::size_t i = 0; i < static_cast<std::size_t>(RE::BIPED_OBJECTS::kTotal); ++i) {
+				auto* item = biped->objects[i].item;
+				auto* light = item ? item->As<RE::TESObjectLIGH>() : nullptr;
+				if (light && light->CanBeCarried()) return true;
+			}
+			return false;
+		}
+
+		void Refresh3D(RE::Actor* a)
+		{
+			if (auto* proc = a->GetActorRuntimeData().currentProcess; proc && proc->middleHigh) {
+				proc->Set3DUpdateFlag(RE::RESET_3D_FLAGS::kModel);
+				proc->Update3DModel(a);
+			}
+		}
+
+		void ResetRepair(Local& a_loc)
+		{
+			a_loc.ghostCycles = 0;
+			a_loc.repairStage = 0;
+		}
+
+		// Escalating repair, one step per cycle: (1) refresh the 3D model, (2) equip the torch again,
+		// (3) take it off properly so data, 3D, light and animation agree. Returns a note for the status table.
+		std::string RepairStuckTorch(RE::Actor* a, Local& a_loc)
+		{
+			const auto now = Clock::now();
+			if (now < a_loc.nextRepair) return "fixing stuck torch";
+			auto* mgr = RE::ActorEquipManager::GetSingleton();
+			if (!mgr) return {};
+
+			if (a_loc.repairStage == 2) {  // we re-equipped it last cycle: now remove it cleanly
+				if (auto* torch = HeldTorch(a)) {
+					mgr->UnequipObject(a, torch, nullptr, 1, nullptr, false, false, false, true);
+				}
+				Refresh3D(a);
+				a_loc.repairStage = 3;
+				a_loc.manualFix = false;
+				a_loc.nextRepair = now + 2s;
+				return "fixing stuck torch";
+			}
+
+			const bool ghost = !HeldTorch(a) && BipedShowsTorch(a);
+			if (!ghost && !a_loc.manualFix) {
+				if (a_loc.repairStage != 0) logger::info("Stuck torch on {} ({:08X}) is fixed.", a->GetName(), a->GetFormID());
+				ResetRepair(a_loc);
+				return {};
+			}
+			if (!a_loc.manualFix && ++a_loc.ghostCycles < 2) return {};  // may just not have been applied yet
+
+			switch (a_loc.repairStage) {
+			case 0: {
+				std::int32_t leftType = -1;
+				a->GetGraphVariableInt("iLeftHandType", leftType);
+				logger::info("Stuck torch on {} ({:08X}): refreshing 3D (manual={}, iLeftHandType={}).", a->GetName(), a->GetFormID(), a_loc.manualFix, leftType);
+				Refresh3D(a);
+				a_loc.repairStage = 1;
+				a_loc.nextRepair = now + 2s;
+				break;
+			}
+			case 1: {
+				auto* torch = IsDualWielding(a) ? nullptr : FindTorch(a);
+				if (!torch) {
+					a_loc.repairStage = 3;
+					a_loc.manualFix = false;
+					a_loc.nextRepair = now;
+					break;
+				}
+				logger::info("Stuck torch on {} ({:08X}): re-equipping once to resynchronize.", a->GetName(), a->GetFormID());
+				{
+					std::scoped_lock l{ g_lock };
+					g_shared[a->GetFormID()].ignoreEquipUntil = now + 4s;
+				}
+				if (!HeldTorch(a)) mgr->EquipObject(a, torch, nullptr, 1, nullptr, false, false, false, true);
+				a_loc.repairStage = 2;
+				a_loc.nextRepair = now + 500ms;
+				break;
+			}
+			default:
+				logger::warn("Stuck torch on {} ({:08X}) could not be fixed; trying again in 30 s.", a->GetName(), a->GetFormID());
+				ResetRepair(a_loc);
+				a_loc.manualFix = false;
+				a_loc.nextRepair = now + 30s;
+				return "stuck torch: could not fix";
+			}
+			return "fixing stuck torch";
+		}
+
 		void StoreSnapshot(Snapshot a_snap)
 		{
 			std::scoped_lock l{ g_snapLock };
@@ -431,11 +545,13 @@ namespace Torch
 			// ---- Disturbance detection: first sighting, new cell, or teleport. Each one means the engine is
 			// (re)building this actor's 3D, so equipment is off limits for a few seconds.
 			{
-				const auto*  pcell = a->GetParentCell();
-				const auto   cellId = pcell ? pcell->GetFormID() : 0;
+				// Exterior grid cells change constantly while walking and do not rebuild the actor. Only a different
+				// interior, a change between interior and exterior, or another worldspace counts.
+				const auto   cellId = AreaKey(a);
 				const auto   pos = a->GetPosition();
 				const bool   moved = loc.seen && loc.lastPos.GetSquaredDistance(pos) > TELEPORT_DISTANCE * TELEPORT_DISTANCE;
 				if (!loc.seen || cellId != loc.lastCell || moved) {
+					ResetRepair(loc);
 					loc.settleUntil = now + std::chrono::milliseconds(static_cast<int>(cfg.settleSeconds * 1000.0f));
 					if (loc.holding) SetHold(a, loc, false);
 				}
@@ -570,7 +686,18 @@ namespace Torch
 				}
 
 				loc.selected = w.selected;
+				if (g_fixRequested) loc.manualFix = true;
 
+				// A stuck torch takes precedence over the normal action (not while the actor is busy).
+				const bool repair = w.effective != Verdict::Force && HardBusy(a).empty() &&
+				                    (loc.repairStage != 0 || loc.manualFix || (!HeldTorch(a) && BipedShowsTorch(a)));
+				if (w.effective == Verdict::Force) {
+					ResetRepair(loc);
+					loc.manualFix = false;
+				}
+				if (repair) {
+					if (auto note = RepairStuckTorch(a, loc); !note.empty()) info.note = std::move(note);
+				} else {
 				switch (w.effective) {
 				case Verdict::Forbid:
 					DoForbid(a, loc);  // always allowed: taking a torch away is never blocked by a back-off
@@ -601,6 +728,7 @@ namespace Torch
 				default:
 					break;
 				}
+				}
 
 				// Pause the engine's own torch logic ONLY for a follower on whom it demonstrably keeps
 				// equipping a torch although it is forbidden.
@@ -609,6 +737,7 @@ namespace Torch
 			}
 
 			info.holdingTorch = HeldTorch(a) != nullptr;
+			info.visualOnly = !info.holdingTorch && !w.settling && BipedShowsTorch(a);
 			return info;
 		}
 
@@ -699,6 +828,12 @@ namespace Torch
 		});
 	}
 
+	void RequestFix()
+	{
+		g_fixRequested = true;
+		logger::info("Manual 'fix stuck torches' requested.");
+	}
+
 	// ------------------------------------------------------------------ update
 	void Update()
 	{
@@ -713,9 +848,9 @@ namespace Torch
 
 		// A new cell for the player means followers are being (re)built too.
 		{
-			static RE::FormID lastPlayerCell = 0;
-			if (cell->GetFormID() != lastPlayerCell) {
-				lastPlayerCell = cell->GetFormID();
+			static RE::FormID lastPlayerArea = 0;
+			if (const auto area = AreaKey(player); area != lastPlayerArea) {
+				lastPlayerArea = area;
 				ExtendGlobalSettle(cfg.settleSeconds);
 			}
 		}
@@ -791,6 +926,7 @@ namespace Torch
 		StoreSnapshot(std::move(snap));
 
 		if (apply) {
+			g_fixRequested = false;  // every current follower has picked the request up
 			// Drop state (and release engine holds) for actors that are no longer relevant.
 			ReleaseHolds(&ids);
 			std::scoped_lock l{ g_lock };
@@ -811,7 +947,7 @@ namespace Torch
 
 			auto&      sh = it->second;
 			const auto now = Clock::now();
-			if (now < sh.forbidBackoffUntil) return;
+			if (now < sh.forbidBackoffUntil || now < sh.ignoreEquipUntil) return;
 
 			// If the engine equips a torch although we are holding its evaluation, the hold does not work
 			// on this setup (or something else equips torches). After a few such failures we switch the

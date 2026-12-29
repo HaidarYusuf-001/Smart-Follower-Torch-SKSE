@@ -1,7 +1,7 @@
 -- AdaptiveFollowerTorch: build script (requires xmake >= 3.0.0)
 set_xmakever("3.0.0")
 set_project("AdaptiveFollowerTorch")
-set_version("1.1.0")
+set_version("1.2.1")
 set_license("GPL-3.0")            -- CommonLibSSE-NG is GPL-3.0-or-later (see the License section of the tutorial)
 set_arch("x64")
 set_languages("c++23")
